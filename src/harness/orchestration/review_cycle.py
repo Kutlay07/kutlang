@@ -1,8 +1,12 @@
 import asyncio
+import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
+
+logger = logging.getLogger(__name__)
 
 
 class Stage(StrEnum):
@@ -49,20 +53,40 @@ async def run_review_cycle(
     reviewer: WorkflowAgent,
     *,
     publish: Callable[[StageEvent], None],
+    stage_timeout: float = 120.0,
 ) -> ReviewCycleResult:
-    """Run one draft, review, and revision; publish stage transitions in order."""
+    """Run one draft, review, and revision with best-effort stage notifications.
+
+    The deadline uses cooperative asyncio cancellation. Adapters must avoid
+    blocking the event loop and apply their own timeouts to blocking I/O.
+    """
+
+    if not math.isfinite(stage_timeout) or stage_timeout <= 0:
+        raise ValueError("stage_timeout must be positive and finite")
+
+    def notify(stage: Stage, status: StageStatus) -> None:
+        try:
+            publish(StageEvent(stage, status))
+        except Exception as error:
+            logger.warning(
+                "Could not publish %s status for %s (%s)",
+                status,
+                stage,
+                type(error).__name__,
+            )
 
     async def execute(agent: WorkflowAgent, request: AgentRequest) -> str:
-        publish(StageEvent(request.stage, StageStatus.RUNNING))
+        notify(request.stage, StageStatus.RUNNING)
         try:
-            output = await agent.run(request)
+            async with asyncio.timeout(stage_timeout):
+                output = await agent.run(request)
         except asyncio.CancelledError:
-            publish(StageEvent(request.stage, StageStatus.CANCELLED))
+            notify(request.stage, StageStatus.CANCELLED)
             raise
         except Exception:
-            publish(StageEvent(request.stage, StageStatus.FAILED))
+            notify(request.stage, StageStatus.FAILED)
             raise
-        publish(StageEvent(request.stage, StageStatus.SUCCEEDED))
+        notify(request.stage, StageStatus.SUCCEEDED)
         return output
 
     draft = await execute(worker, AgentRequest(task, Stage.DRAFT))

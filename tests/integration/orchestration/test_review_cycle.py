@@ -81,3 +81,51 @@ async def test_review_failure_or_cancellation_stops_the_cycle(error, status):
         StageEvent(Stage.REVIEW, StageStatus.RUNNING),
         StageEvent(Stage.REVIEW, status),
     ]
+
+
+@pytest.mark.asyncio
+async def test_review_deadline_cancels_waiting_agent_and_skips_revision():
+    class WaitingReviewer:
+        async def run(self, request: AgentRequest) -> str:
+            await asyncio.Event().wait()
+            pytest.fail("Expected the review to be cancelled")
+
+    worker = FakeAgent(["Draft"])
+    events = []
+
+    with pytest.raises(TimeoutError):
+        await run_review_cycle(
+            "Improve docs",
+            worker,
+            WaitingReviewer(),
+            publish=events.append,
+            stage_timeout=0.01,
+        )
+
+    assert [request.stage for request in worker.requests] == [Stage.DRAFT]
+    assert events[-1] == StageEvent(Stage.REVIEW, StageStatus.FAILED)
+
+
+@pytest.mark.asyncio
+async def test_publisher_failure_preserves_agent_outcomes(caplog):
+    def broken_publisher(event: StageEvent) -> None:
+        if event.status is not StageStatus.RUNNING:
+            raise OSError("Event sink unavailable")
+
+    completed = await run_review_cycle(
+        "Improve docs",
+        FakeAgent(["Draft", "Revision"]),
+        FakeAgent(["Feedback"]),
+        publish=broken_publisher,
+    )
+    assert completed.revision == "Revision"
+
+    for error in (RuntimeError("review failed"), asyncio.CancelledError()):
+        with pytest.raises(type(error)) as raised:
+            await run_review_cycle(
+                "Improve docs", FakeAgent(["Draft"]), FakeAgent([error]),
+                publish=broken_publisher,
+            )
+        assert raised.value is error
+
+    assert "Could not publish failed status for review" in caplog.text
